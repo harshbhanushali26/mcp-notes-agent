@@ -1,4 +1,7 @@
+import logging
 import os
+import sys
+import tempfile
 from pathlib import Path
 
 from mcp.server import MCPServer
@@ -6,6 +9,13 @@ from mcp.server import MCPServer
 BASE_DIR = Path(os.environ.get("NOTES_DIR", Path(__file__).parent / "notes")).resolve()
 BASE_DIR.mkdir(parents=True, exist_ok=True)
 MAX_SIZE = 500 * 1024   # 500 KB
+
+logging.basicConfig(
+    stream=sys.stderr,
+    level=os.environ.get("LOG_LEVEL", "WARNING").upper(),
+    format="%(asctime)s [server] %(levelname)s %(message)s",
+)
+logger = logging.getLogger("mcp-file-server")
 
 mcp = MCPServer("file-server")
 
@@ -20,8 +30,49 @@ def _safe_path(name: str) -> Path:
 
     target = (BASE_DIR / name).resolve()
     if target != BASE_DIR and BASE_DIR not in target.parents:
+        logger.warning("Blocked path escape attempt: %r", name)
         raise ValueError(f"Access denied: '{name}' is outside the allowed folder.")
     return target
+
+
+def _read_utf8_safe(target: Path, name: str) -> str:
+    """Validate target exists as a file within MAX_SIZE and decode as UTF-8."""
+    if not target.exists():
+        raise FileNotFoundError(f"File not found: '{name}'. Try list_files to see what exists.")
+    if target.is_dir():
+        raise IsADirectoryError(f"'{name}' is a folder, not a file.")
+
+    size = target.stat().st_size
+    if size > MAX_SIZE:
+        raise ValueError(f"File too large: {size // 1024} KB (limit is {MAX_SIZE // 1024} KB).")
+
+    try:
+        return target.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError("File not supported: not a text file. Try .txt, .md or similar.") from e
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    """Write UTF-8 text atomically via a sibling temp file and os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp.write(content)
+            tmp_path = Path(tmp.name)
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
 
 # ===================================================
 # Tools
@@ -53,28 +104,14 @@ def read_file(filename: str) -> str:
     """Read a text file from the notes folder. Max size 500 KB."""
     try:
         target = _safe_path(filename)
-    except ValueError as e:
+        return _read_utf8_safe(target, filename)
+    except (ValueError, FileNotFoundError, IsADirectoryError) as e:
         return str(e)
-
-    if not target.exists():
-        return f"File not found: '{filename}'. Try list_files to see what exists."
-    if target.is_dir():
-        return f"'{filename}' is a folder. Use list_files to see its contents."
-
-    size = target.stat().st_size  # checked before reading
-    if size > MAX_SIZE:
-        return f"File too large: {size // 1024} KB (limit is {MAX_SIZE // 1024} KB)."
-
-    try:
-        return target.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        return "File not supported: not a text file. Try .txt, .md or similar."
 
 
 @mcp.tool()
 def write_file(filename: str, content: str) -> str:
     """Create a new text file or overwrite an existing one in the notes folder."""
-
     try:
         target = _safe_path(filename)
     except ValueError as e:
@@ -87,8 +124,8 @@ def write_file(filename: str, content: str) -> str:
     if size > MAX_SIZE:
         return f"Content too large: {size // 1024} KB (limit is {MAX_SIZE // 1024} KB)."
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    _atomic_write_text(target, content)
+    logger.info("write_file %r (%d bytes)", filename, size)
     return f"Saved '{filename}' ({size} bytes)."
 
 
@@ -96,21 +133,14 @@ def write_file(filename: str, content: str) -> str:
 def edit_file(filename: str, old_text: str, new_text: str) -> str:
     """Replace an exact snippet of text inside an existing file.
     old_text must match uniquely so unintended edits are prevented."""
+    if not old_text:
+        return "old_text cannot be empty."
 
     try:
         target = _safe_path(filename)
-    except ValueError as e:
+        text = _read_utf8_safe(target, filename)
+    except (ValueError, FileNotFoundError, IsADirectoryError) as e:
         return str(e)
-
-    if not target.exists():
-        return f"File not found: '{filename}'. Try list_files to see what exists."
-    if target.is_dir():
-        return f"'{filename}' is a folder, not a file."
-
-    try:
-        text = target.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        return "File not supported: not a text file."
 
     matches = text.count(old_text)
     if matches == 0:
@@ -122,7 +152,8 @@ def edit_file(filename: str, old_text: str, new_text: str) -> str:
     if len(updated.encode("utf-8")) > MAX_SIZE:
         return f"Edit rejected: resulting file exceeds {MAX_SIZE // 1024} KB limit."
 
-    target.write_text(updated, encoding="utf-8")
+    _atomic_write_text(target, updated)
+    logger.info("edit_file %r", filename)
     return f"Updated '{filename}'."
 
 
@@ -153,11 +184,15 @@ def search_files(query: str, subfolder: str = "") -> str:
             continue
 
         rel_path = path.relative_to(BASE_DIR).as_posix()
-        for line_no, line in enumerate(lines, start=1):
-            if needle in line.lower():
-                hits.append(f"{rel_path}:{line_no}: {line.strip()}")
-                if len(hits) >= 50:
-                    return "\n".join(hits) + "\n... (truncated at 50 matches)"
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                for line_no, line in enumerate(f, start=1):
+                    if needle in line.lower():
+                        hits.append(f"{rel_path}:{line_no}: {line.strip()}")
+                        if len(hits) >= 50:
+                            return "\n".join(hits) + "\n... (truncated at 50 matches)"
+        except UnicodeDecodeError:
+            continue
 
     return "\n".join(hits) if hits else f"No matches found for '{query}'."
 
@@ -181,9 +216,7 @@ def notes_overview() -> str:
 def note_resource(filename: str) -> str:
     """Dynamic resource template to read any note directly by URI."""
     target = _safe_path(filename)
-    if not target.exists() or not target.is_file():
-        raise FileNotFoundError(f"Note not found: '{filename}'")
-    return target.read_text(encoding="utf-8")
+    return _read_utf8_safe(target, filename)
 
 
 # ===================================================

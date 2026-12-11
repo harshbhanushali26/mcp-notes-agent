@@ -13,3 +13,14 @@ wheels/
 
 # env keys
 .env
+
+
+# Test cache
+.pytest_cache/
+
+# Local runtime notes
+notes/*
+!notes/notes.txt
+!notes/projects/
+notes/projects/*
+!notes/projects/mcp.md
